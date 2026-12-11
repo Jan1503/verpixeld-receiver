@@ -1,0 +1,16 @@
+[Unit]
+Description=verpixeld receiver (LED wall driven by a verpixeld host)
+Wants=network-online.target
+After=network-online.target rgbdisplay.service rgb-display.service
+# verpixeld itself on the same Pi uses the same pins and ports
+Conflicts=rgbdisplay.service rgb-display.service
+
+[Service]
+# Starts as root for the GPIO, then drops to the user "daemon".
+ExecStart=/usr/local/bin/verpixeld-receiver /var/lib/verpixeld-receiver/config
+StateDirectory=verpixeld-receiver
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
