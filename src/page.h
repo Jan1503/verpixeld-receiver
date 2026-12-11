@@ -22,15 +22,16 @@ button.p{background:#3b82f6;color:#fff}.b{display:flex;flex-wrap:wrap;gap:8px;ma
 const F=[['name','Name'],['rows','Rows per panel'],['cols','Columns per panel'],['chain','Panels in a chain'],['parallel','Parallel chains'],
 ['rgb','Colour order',['RGB','RBG','GRB','GBR','BRG','BGR']],['panel_type','Panel type (chip)'],['mapping','Hardware mapping'],['mapper','Pixel mapper'],
 ['row_addr','Row address type'],['multiplexing','Multiplexing'],['scan','Scan mode'],['slowdown','GPIO slowdown'],['pwm_bits','PWM bits'],['pwm_lsb_ns','PWM LSB (ns)'],
-['dither_bits','Dither bits'],['limit_hz','Refresh limit (Hz, 0 = none)'],['idle','Without a signal',['info','black','hold']],['idle_sec','… after seconds']];
+['dither_bits','Dither bits'],['limit_hz','Refresh limit (Hz, 0 = none)'],['idle','Without a signal',['info','black','hold']],['idle_sec','… after seconds'],
+['sound','Sound (auto, off, ALSA device)'],['camera','USB camera for the host',[['0','off'],['1','on']]]];
 const $=i=>document.getElementById(i),post=(u,b)=>fetch(u,{method:'POST',headers:{'X-Receiver':'1','Content-Type':'application/x-www-form-urlencoded'},body:b||''}).then(r=>r.json());
 function show(list){const d=$('st');d.textContent='';for(const[k,v]of list){const w=document.createElement('div'),t=document.createElement('dt'),x=document.createElement('dd');t.textContent=k;x.textContent=v;w.append(t,x);d.append(w)}}
 async function status(first){if(document.hidden&&!first)return;try{const s=await(await fetch('/status')).json();$('n').textContent=s.name;
 $('s').textContent=s.wrong?'verpixeld sends '+s.wrong+', this wall has '+s.w+' x '+s.h:s.from?'Picture from '+s.from:'Waiting for verpixeld';
-show([['Size',s.w+' × '+s.h],['Pictures/s',s.fps.toFixed(1)],['Pictures',s.good],['Incomplete',s.drop],['Temperature',s.temp.toFixed(1)+' °C'],['Address',s.ip],['Version',s.ver],['Running',Math.floor(s.up/3600)+' h '+Math.floor(s.up/60)%60+' min']]);
+show([['Size',s.w+' × '+s.h],['Pictures/s',s.fps.toFixed(1)],['Pictures',s.good],['Incomplete',s.drop],['Sound',!s.audio?'off':s.audio.error||(s.audio.live?'playing, ':'ready, ')+(s.audio.mute?'muted':s.audio.vol+' %')],['Camera',!s.cameraName?'none':!s.camera?'off':s.cameraOn?'in use':'ready'],['Temperature',s.temp.toFixed(1)+' °C'],['Address',s.ip],['Version',s.ver],['Running',Math.floor(s.up/3600)+' h '+Math.floor(s.up/60)%60+' min']]);
 }catch(e){$('s').textContent='No answer from the receiver'}}
 async function conf(){const c=await(await fetch('/config')).json();$('b').value=c.brightness;$('bv').textContent=c.brightness+' %';$('fs').textContent='';
-for(const[k,l,o]of F){const b=document.createElement('label');b.textContent=l;let e;if(o){e=document.createElement('select');for(const v of o)e.add(new Option(v,v))}else e=document.createElement('input');
+for(const[k,l,o]of F){const b=document.createElement('label');b.textContent=l;let e;if(o){e=document.createElement('select');for(const v of o)e.add(Array.isArray(v)?new Option(v[1],v[0]):new Option(v,v))}else e=document.createElement('input');
 e.name=k;e.value=c[k];b.append(e);$('fs').append(b)}}
 $('b').oninput=e=>{$('bv').textContent=e.target.value+' %'};$('b').onchange=e=>post('/brightness','v='+e.target.value);
 document.querySelectorAll('[data-t]').forEach(b=>b.onclick=()=>post('/test','p='+b.dataset.t));

@@ -16,6 +16,8 @@ struct Config {
     std::string rgb = "RGB", mapper, panel_type, mapping = "regular";
     std::string idle = "info";  // info | black | hold
     int idle_sec = 10;
+    std::string sound = "auto";  // auto | off | an ALSA device
+    int camera = 0;              // the USB camera may be used by the host
 
     struct Int { const char *key; int Config::*v; int lo, hi; };
     struct Str { const char *key; std::string Config::*v; size_t max; };
@@ -29,7 +31,8 @@ struct Config {
             {"brightness", &Config::brightness, 1, 100},   {"row_addr", &Config::row_addr, 0, 5},
             {"scan", &Config::scan, 0, 1},         {"multiplexing", &Config::multiplexing, 0, 22},
             {"limit_hz", &Config::limit_hz, 0, 400}, {"inverse", &Config::inverse, 0, 1},
-            {"no_pulse", &Config::no_pulse, 0, 1}, {"idle_sec", &Config::idle_sec, 1, 3600}};
+            {"no_pulse", &Config::no_pulse, 0, 1}, {"idle_sec", &Config::idle_sec, 1, 3600},
+            {"camera", &Config::camera, 0, 1}};
         return k;
     }
 
@@ -37,8 +40,16 @@ struct Config {
         static const std::vector<Str> k = {
             {"name", &Config::name, 15},       {"rgb", &Config::rgb, 3},
             {"mapper", &Config::mapper, 80},   {"panel_type", &Config::panel_type, 16},
-            {"mapping", &Config::mapping, 24}, {"idle", &Config::idle, 5}};
+            {"mapping", &Config::mapping, 24}, {"idle", &Config::idle, 5},
+            {"sound", &Config::sound, 64}};
         return k;
+    }
+
+    // Only cards by name or number: other ALSA names can write files and start programs.
+    static bool isSoundDevice(const std::string &v) {
+        if (v == "auto" || v == "off" || v == "default") return true;
+        if (v.rfind("hw:", 0) != 0 && v.rfind("plughw:", 0) != 0) return false;
+        return std::all_of(v.begin(), v.end(), [](unsigned char c) { return isalnum(c) || c == ':' || c == '=' || c == ',' || c == '_'; });
     }
 
     // Takes a value if it is valid. The text ends up in JSON, HTML and the config file, so anything that
@@ -58,6 +69,7 @@ struct Config {
             for (const unsigned char c : value)
                 if (c < 0x20 || c > 0x7e || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&') return false;
             if (key == "idle" && value != "info" && value != "black" && value != "hold") return false;
+            if (key == "sound" && !isSoundDevice(value)) return false;
             if (key == "rgb") {
                 std::string sorted = value;
                 std::sort(sorted.begin(), sorted.end());

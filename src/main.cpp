@@ -1,5 +1,5 @@
 // verpixeld receiver: shows the RGB frames a verpixeld host sends over the network on a HUB75 wall.
-// Everything else (layouts, video, sound) happens on the host. GPL-3.0-or-later.
+// It can also play the host's sound and hand it the picture of a USB camera. Everything else happens on the host. GPL-3.0-or-later.
 
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -13,6 +13,8 @@
 #include <mutex>
 #include <thread>
 
+#include "audio.h"
+#include "camera.h"
 #include "config.h"
 #include "graphics.h"
 #include "led-matrix.h"
@@ -20,7 +22,7 @@
 #include "stream.h"
 #include "web.h"
 
-#define VERSION "1.0"
+#define VERSION "1.1"
 
 namespace {
 
@@ -43,6 +45,8 @@ struct Shared {
     std::atomic<uint64_t> good{0}, drop{0};
     std::atomic<float> fps{0};
     int width = 0, height = 0;
+    Audio *audio = nullptr;
+    Camera *camera = nullptr;
 };
 
 struct Identity {
@@ -163,16 +167,21 @@ Response statusJson(Shared &s, Clock::time_point started) {
     const Identity me = identify();
     const double temp = std::atof(readText("/sys/class/thermal/thermal_zone0/temp").c_str()) / 1000.0;
     const long up = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - started).count();
+    std::string cameraName;
+    const bool haveCamera = !findCamera(&cameraName).empty();
+    const std::string sound = s.audio ? ",\"audio\":" + s.audio->json() : "";
     std::lock_guard<std::mutex> hold(s.lock);
     char b[1024];
     std::snprintf(b, sizeof b,
                   "{\"kind\":\"verpixeld-panel\",\"board\":\"pi\",\"format\":\"rgb\",\"ip\":\"%s\",\"mac\":\"%s\",\"id\":\"%s\","
                   "\"name\":\"%s\",\"host\":\"%s\",\"ver\":\"" VERSION "\",\"w\":%d,\"h\":%d,\"bits\":%d,\"udp\":%d,\"web\":%d,"
-                  "\"good\":%llu,\"drop\":%llu,\"fps\":%.1f,\"up\":%ld,\"temp\":%.1f,\"brightness\":%d,\"from\":\"%s\",\"wrong\":\"%s\"}",
+                  "\"good\":%llu,\"drop\":%llu,\"fps\":%.1f,\"up\":%ld,\"temp\":%.1f,\"brightness\":%d,\"from\":\"%s\",\"wrong\":\"%s\","
+                  "\"camera\":%d,\"cameraName\":\"%s\",\"cameraOn\":%d",
                   me.ip.c_str(), me.mac.c_str(), me.id.c_str(), s.config.name.c_str(), me.host.c_str(), s.width, s.height,
                   RgbBits, StreamPort, WebPort, (unsigned long long)s.good, (unsigned long long)s.drop, double(s.fps), up, temp,
-                  int(s.brightness), s.from.c_str(), s.wrong.c_str());
-    return {200, "application/json", b};
+                  int(s.brightness), s.from.c_str(), s.wrong.c_str(), haveCamera && s.config.camera ? 1 : 0, cameraName.c_str(),
+                  s.camera->busy() ? 1 : 0);
+    return {200, "application/json", b + sound + "}"};
 }
 
 Response handle(Shared &s, Clock::time_point started, const Request &q) {
@@ -182,6 +191,25 @@ Response handle(Shared &s, Clock::time_point started, const Request &q) {
     if (q.path == "/config" && q.method == "GET") {
         std::lock_guard<std::mutex> hold(s.lock);
         return {200, "application/json", s.config.json()};
+    }
+
+    // Only for the host that drives the wall, and only if it was allowed on the page.
+    if (q.path == "/camera") {
+        const auto number = [&q](const char *key, int otherwise, int lo, int hi) {
+            const auto v = q.query.find(key);
+            return v == q.query.end() ? otherwise : std::clamp(std::atoi(v->second.c_str()), lo, hi);
+        };
+        const auto allowed = [&s, peer = q.peer] {
+            std::lock_guard<std::mutex> hold(s.lock);
+            return s.config.camera != 0 && s.from == peer;
+        };
+        if (!allowed()) return fail(403, "the camera is off or this is not the host of the wall");
+        const std::string device = findCamera();
+        if (device.empty()) return fail(404, "no camera");
+        Response r;
+        r.takeOver = [&s, allowed, device, w = number("w", 640, 160, 1920), h = number("h", 480, 90, 1080),
+                      fps = number("fps", 15, 1, 30)](int sock) { s.camera->serve(sock, device, w, h, fps, allowed); };
+        return r;
     }
 
     // The host's "identify" comes as the RP2350 panels' test commands; everything else of theirs is ignored.
@@ -457,16 +485,34 @@ int main(int argc, char **argv) {
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
     const auto started = Clock::now();
+    std::string card = c.sound == "off" ? "" : c.sound == "auto" ? findSoundCard() : c.sound;
+    const int sound = card.empty() ? -1 : bindUdp(Audio::Port, 1 << 18);
+    if (!card.empty() && sound < 0) {
+        std::fprintf(stderr, "no sound: port %d is in use\n", Audio::Port);
+        card.clear();
+    }
+    Audio audio(card, g_run);
+    Camera camera(g_run);
+    s.camera = &camera;
+    std::thread hear, play;
+    if (!card.empty()) {
+        s.audio = &audio;
+        hear = std::thread([&] { audio.receive(sound); });
+        play = std::thread([&] { audio.play(); });
+    }
     std::thread discover([&] { discoveryLoop(s, discovery); });
     std::thread pages([&] {
         while (g_run) serveOne(web, [&](const Request &q) { return handle(s, started, q); });
     });
-    std::printf("verpixeld receiver " VERSION ", %dx%d, page on port %d\n", s.width, s.height, WebPort);
+    std::printf("verpixeld receiver " VERSION ", %dx%d, page on port %d, sound %s\n", s.width, s.height, WebPort,
+                card.empty() ? "off" : card.c_str());
     std::fflush(stdout);
 
     streamLoop(s, c, stream, matrix, haveFont ? &font : nullptr);
 
     pages.join();
+    if (hear.joinable()) hear.join();
+    if (play.joinable()) play.join();
     discover.join();
     if (matrix) {
         matrix->Clear();

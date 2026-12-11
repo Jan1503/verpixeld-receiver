@@ -14,12 +14,14 @@
 struct Request {
     std::string method, path, body;
     std::map<std::string, std::string> query;
+    std::string peer;       // the address it came from
     bool fromPage = false;  // carries our own header, which a form on a foreign web page cannot send
 };
 
 struct Response {
     int status = 200;
     std::string type = "application/json", body = "{\"ok\":1}";
+    std::function<void(int)> takeOver = nullptr;  // answers by itself and closes the connection
 };
 
 inline std::string urlDecode(const std::string &s) {
@@ -66,7 +68,9 @@ inline int listenTcp(uint16_t port) {
 inline void serveOne(int listener, const std::function<Response(const Request &)> &handle) {
     timeval wait{1, 0};
     setsockopt(listener, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
-    const int c = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+    sockaddr_in from{};
+    socklen_t fromLen = sizeof from;
+    const int c = accept4(listener, reinterpret_cast<sockaddr *>(&from), &fromLen, SOCK_CLOEXEC);
     if (c < 0) return;
     timeval limit{2, 0};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
@@ -104,7 +108,10 @@ inline void serveOne(int listener, const std::function<Response(const Request &)
         }
         q.body = in.substr(head + 4, need);
         q.fromPage = in.substr(0, head).find("X-Receiver:") != std::string::npos;
+        char peer[INET_ADDRSTRLEN];
+        q.peer = inet_ntop(AF_INET, &from.sin_addr, peer, sizeof peer);
         r = handle(q);
+        if (r.takeOver) return r.takeOver(c);
     }
 
     const char *text = r.status == 200 ? "OK" : r.status == 400 ? "Bad Request" : r.status == 403 ? "Forbidden" : "Not Found";

@@ -1,8 +1,23 @@
 # verpixeld receiver
 
 Turns a Raspberry Pi with a HUB75 wall into a display for a [verpixeld](https://github.com/Jan1503/verpixeld) host
-that runs somewhere else. The host does the layouts, video and sound and sends finished pictures over the network.
-The Pi only shows them: one small program, about 8 MB of memory, no .NET.
+that runs somewhere else. The host does the layouts and video and sends finished pictures over the network.
+The Pi shows them, plays the sound on its sound card and can hand the host the picture of a USB camera: one small
+program, about 12 MB of memory, no .NET.
+
+```mermaid
+flowchart LR
+    H["verpixeld host<br/>NAS, PC or another Pi"] -- "picture, UDP 7777" --> R["verpixeld receiver<br/>Raspberry Pi"]
+    H -- "sound, UDP 7779" --> R
+    R -- "USB camera, MJPEG" --> H
+    R --> W["HUB75 wall"]
+    R --> S["USB sound card"]
+```
+
+- **Picture**: any size the LED library can drive, 30 pictures/s on 384 × 192, and the LED refresh hardly notices the network traffic
+- **Sound**: the wall's videos, radio and games play on the sound card of the Pi
+- **Camera**: a USB camera for a canvas in the Studio, off until you allow it
+- **Set up in the browser**: panel layout, colour order, test pictures, brightness
 
 It behaves like the RP2350 network panels: it is found by the panel scan, has a small settings page, and knows
 nothing about what it shows.
@@ -16,6 +31,9 @@ Pi 4, 384 × 192 pixels (3 × 3 panels of 128 × 64), wired network:
 | Pictures per second | 30 as sent by verpixeld, up to 50 |
 | Lost pictures | none in about 2,700 |
 | CPU besides the LED refresh | 25 % of one core at 30 pictures/s |
+| Sound | no dropouts in 60 s, about 65 ms behind the host, 1.5 Mbit/s |
+| Camera | 1 Mbit/s at 640 × 480, 9 Mbit/s at 1280 × 720 and 30 pictures/s |
+| LED refresh with sound or camera | within 2 % of the refresh without them |
 | Data | about 53 Mbit/s when everything moves, next to nothing for a still picture |
 
 Use a network cable. Wi-Fi has not been tested.
@@ -26,7 +44,7 @@ The panels are driven by the official [rpi-rgb-led-matrix](https://github.com/hz
 Its README covers the wiring, the sound module that has to be switched off, and `isolcpus=3`.
 
 ```bash
-sudo apt install git g++ make
+sudo apt install git g++ make libasound2-dev
 git clone https://github.com/hzeller/rpi-rgb-led-matrix
 make -C rpi-rgb-led-matrix/lib
 cd verpixeld-receiver
@@ -54,6 +72,18 @@ own and applies it at full colour depth.
 Without a signal the wall shows its name and address for ten minutes and then turns black. "Without a signal" can
 also be `black` or `hold` (the last picture stays).
 
+## Sound and camera
+
+**Sound** goes to the first sound card that is not an HDMI socket. Another one can be set as an ALSA device
+(`plughw:CARD=Go,DEV=0`), `off` switches it off. A wall added in verpixeld under Settings → Walls uses it right away;
+otherwise choose the receiver as audio output there. The Pi's own headphone socket does not work, because the LED
+library needs its hardware.
+
+**Camera:** a USB camera that delivers MJPEG, such as most webcams. It is off until "USB camera for the host" is
+switched on here. It then shows up in verpixeld as a camera of this wall, for a canvas in the Studio or on the
+Create tab. The picture is passed on as the camera makes it, and only while it is used. Only the computer that
+currently drives the wall gets it. It is not encrypted on the way.
+
 The page has no password. Keep the Pi in your home network.
 
 ## Protocol
@@ -80,9 +110,13 @@ One sender at a time: a second one is ignored until the first has been silent fo
 Port 7778 answers the panel scan, with 24 as colour depth. The sender is `RgbStreamer` in
 [PixPlane](https://github.com/Jan1503/pixplane).
 
+Port 7779 takes the sound as [PixTone](https://github.com/Jan1503/pixtone) packets (48 kHz stereo, 7.5 ms each) and
+`VVOL` for the volume. `/status` describes it in its `audio` part. `GET /camera?w=640&h=480&fps=15` on port 5000
+answers with an MJPEG stream.
+
 ## Tests
 
-`make test` checks the frame assembly and the settings. It needs neither a Pi nor the library.
+`make test` checks the frame assembly, the sound queue and the settings. It needs neither a Pi nor the library.
 
 ## License
 

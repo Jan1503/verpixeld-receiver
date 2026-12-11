@@ -4,9 +4,9 @@ PREFIX  ?= /usr/local
 CXXFLAGS ?= -O3 -Wall -Wextra
 
 verpixeld-receiver: src/main.cpp $(wildcard src/*.h) $(RGB_LIB)/lib/librgbmatrix.a
-	$(CXX) -std=c++17 $(CXXFLAGS) -I$(RGB_LIB)/include -o $@ src/main.cpp $(RGB_LIB)/lib/librgbmatrix.a -lpthread -lrt -lm
+	$(CXX) -std=c++17 $(CXXFLAGS) -I$(RGB_LIB)/include -o $@ src/main.cpp $(RGB_LIB)/lib/librgbmatrix.a -lasound -lpthread -lrt -lm
 
-test: tests/stream_test.cpp src/stream.h src/config.h
+test: tests/stream_test.cpp src/stream.h src/config.h src/pcm.h
 	$(CXX) -std=c++17 $(CXXFLAGS) -o stream_test tests/stream_test.cpp && ./stream_test
 
 install: verpixeld-receiver
