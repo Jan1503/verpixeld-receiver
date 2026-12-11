@@ -18,6 +18,10 @@ struct Config {
     int idle_sec = 10;
     std::string sound = "auto";  // auto | off | an ALSA device
     int camera = 0;              // the USB camera may be used by the host
+    int hub75 = 1;               // drive the HUB75 panels on the GPIO pins
+    std::string hdmi = "off";    // off | fit | pixel: the picture on the HDMI port as well (or instead)
+    std::string hdmi_mode = "auto";  // auto (what the screen prefers) or WxH, e.g. 1920x1080
+    int pads = 1;                // game controllers at the Pi play the games on the host
 
     struct Int { const char *key; int Config::*v; int lo, hi; };
     struct Str { const char *key; std::string Config::*v; size_t max; };
@@ -32,7 +36,8 @@ struct Config {
             {"scan", &Config::scan, 0, 1},         {"multiplexing", &Config::multiplexing, 0, 22},
             {"limit_hz", &Config::limit_hz, 0, 400}, {"inverse", &Config::inverse, 0, 1},
             {"no_pulse", &Config::no_pulse, 0, 1}, {"idle_sec", &Config::idle_sec, 1, 3600},
-            {"camera", &Config::camera, 0, 1}};
+            {"camera", &Config::camera, 0, 1},     {"hub75", &Config::hub75, 0, 1},
+            {"pads", &Config::pads, 0, 1}};
         return k;
     }
 
@@ -41,7 +46,8 @@ struct Config {
             {"name", &Config::name, 15},       {"rgb", &Config::rgb, 3},
             {"mapper", &Config::mapper, 80},   {"panel_type", &Config::panel_type, 16},
             {"mapping", &Config::mapping, 24}, {"idle", &Config::idle, 5},
-            {"sound", &Config::sound, 64}};
+            {"sound", &Config::sound, 64},     {"hdmi", &Config::hdmi, 5},
+            {"hdmi_mode", &Config::hdmi_mode, 9}};
         return k;
     }
 
@@ -50,6 +56,14 @@ struct Config {
         if (v == "auto" || v == "off" || v == "default") return true;
         if (v.rfind("hw:", 0) != 0 && v.rfind("plughw:", 0) != 0) return false;
         return std::all_of(v.begin(), v.end(), [](unsigned char c) { return isalnum(c) || c == ':' || c == '=' || c == ',' || c == '_'; });
+    }
+
+    // "auto" or width x height, e.g. 1920x1080.
+    static bool isScreenMode(const std::string &v) {
+        if (v == "auto") return true;
+        const auto x = v.find('x');
+        if (x == std::string::npos || x == 0 || x + 1 == v.size()) return false;
+        return std::all_of(v.begin(), v.end(), [](unsigned char c) { return isdigit(c) || c == 'x'; }) && v.find('x', x + 1) == std::string::npos;
     }
 
     // Takes a value if it is valid. The text ends up in JSON, HTML and the config file, so anything that
@@ -70,6 +84,8 @@ struct Config {
                 if (c < 0x20 || c > 0x7e || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&') return false;
             if (key == "idle" && value != "info" && value != "black" && value != "hold") return false;
             if (key == "sound" && !isSoundDevice(value)) return false;
+            if (key == "hdmi" && value != "off" && value != "fit" && value != "pixel") return false;
+            if (key == "hdmi_mode" && !isScreenMode(value)) return false;
             if (key == "rgb") {
                 std::string sorted = value;
                 std::sort(sorted.begin(), sorted.end());

@@ -1,22 +1,27 @@
 # verpixeld receiver
 
-Turns a Raspberry Pi with a HUB75 wall into a display for a [verpixeld](https://github.com/Jan1503/verpixeld) host
-that runs somewhere else. The host does the layouts and video and sends finished pictures over the network.
-The Pi shows them, plays the sound on its sound card and can hand the host the picture of a USB camera: one small
-program, about 12 MB of memory, no .NET.
+Turns a Raspberry Pi with a HUB75 wall, an HDMI screen or both into a display for a
+[verpixeld](https://github.com/Jan1503/verpixeld) host that runs somewhere else. The host does the layouts and video
+and sends finished pictures over the network. The Pi shows them, plays the sound on its sound card, hands the host
+the picture of a USB camera and the buttons of game controllers: one small program, about 12 MB of memory, no .NET.
 
 ```mermaid
 flowchart LR
     H["verpixeld host<br/>NAS, PC or another Pi"] -- "picture, UDP 7777" --> R["verpixeld receiver<br/>Raspberry Pi"]
     H -- "sound, UDP 7779" --> R
     R -- "USB camera, MJPEG" --> H
+    R -- "game controllers" --> H
     R --> W["HUB75 wall"]
+    R --> D["HDMI screen or<br/>LED sending card"]
     R --> S["USB sound card"]
+    P["controllers<br/>USB or Bluetooth"] --> R
 ```
 
 - **Picture**: any size the LED library can drive, 30 pictures/s on 384 × 192, and the LED refresh hardly notices the network traffic
 - **Sound**: the wall's videos, radio and games play on the sound card of the Pi
 - **Camera**: a USB camera for a canvas in the Studio, off until you allow it
+- **Game controllers**: pads at the Pi, by cable or Bluetooth, play the games on the wall; two pads, two players
+- **HDMI**: the same picture on a TV, or on the sending card of a large LED wall, with or without HUB75 panels
 - **Set up in the browser**: panel layout, colour order, test pictures, brightness
 
 It behaves like the RP2350 network panels: it is found by the panel scan, has a small settings page, and knows
@@ -33,7 +38,7 @@ Pi 4, 384 × 192 pixels (3 × 3 panels of 128 × 64), wired network:
 | CPU besides the LED refresh | 25 % of one core at 30 pictures/s |
 | Sound | no dropouts in 60 s, about 65 ms behind the host, 1.5 Mbit/s |
 | Camera | 1 Mbit/s at 640 × 480, 9 Mbit/s at 1280 × 720 and 30 pictures/s |
-| LED refresh with sound or camera | within 2 % of the refresh without them |
+| LED refresh with sound, camera, controllers or HDMI | within 2 % of the refresh without them |
 | Data | about 53 Mbit/s when everything moves, next to nothing for a still picture |
 
 Use a network cable. Wi-Fi has not been tested.
@@ -44,7 +49,7 @@ The panels are driven by the official [rpi-rgb-led-matrix](https://github.com/hz
 Its README covers the wiring, the sound module that has to be switched off, and `isolcpus=3`.
 
 ```bash
-sudo apt install git g++ make libasound2-dev
+sudo apt install git g++ make libasound2-dev bluez
 git clone https://github.com/hzeller/rpi-rgb-led-matrix
 make -C rpi-rgb-led-matrix/lib
 cd verpixeld-receiver
@@ -86,6 +91,28 @@ currently drives the wall gets it. It is not encrypted on the way.
 
 The page has no password. Keep the Pi in your home network.
 
+## Game controllers
+
+Gamepads at the Pi play the games on the wall: Xbox and PlayStation pads, 8BitDo, GameSir and most others that
+Linux knows as a gamepad. By cable they work right away. For Bluetooth, put the controller into pairing mode, press
+**Search** in "Bluetooth controllers" on this page, then **Pair**. A paired controller connects again by itself
+when it is switched on. `sudo make install` adds a D-Bus rule that lets the receiver (user `daemon`) talk to BlueZ.
+
+The receiver sends the buttons to the host that drives the wall. verpixeld presses the keys of the game there, as
+the Studio does for a gamepad in the browser: A is Space, Start is Enter, the d-pad and the left stick are the arrow
+keys, unless the game binds `PadA`, `PadStart`, ... itself. The first controller that presses a button is player 1,
+the next one player 2. A game with two-player controls binds `Pad2A`, `Pad2Left`, ...; a game without them takes
+both controllers as player 1. "Game controllers" in the settings switches this off.
+
+## HDMI
+
+"HDMI output" shows the picture on the Pi's HDMI port as well: `fit` scales it in whole multiples to the screen,
+centred and with sharp pixels (384 × 192 becomes 1920 × 960 on a 1080p screen); `pixel` puts one LED on one screen
+pixel at the top left, as the sending cards of LED walls (Colorlight, Novastar) expect it. The display hardware does
+the scaling, so it costs no CPU worth mentioning. "HDMI mode" is `auto` (what the screen prefers) or a size such as
+`1920x1080`; `1920x1080` and `1280x720` also work with a sending card that does not tell its modes. With
+"HUB75 panels" off the Pi drives only the screen; the size is then panel columns × chain by panel rows × parallel.
+
 ## Protocol
 
 UDP port 7777, one datagram per fragment, big endian:
@@ -114,9 +141,15 @@ Port 7779 takes the sound as [PixTone](https://github.com/Jan1503/pixtone) packe
 `VVOL` for the volume. `/status` describes it in its `audio` part. `GET /camera?w=640&h=480&fps=15` on port 5000
 answers with an MJPEG stream.
 
+Game controllers go to the host from port 7777, to where the frames come from: `VPXD`, `0x05`, a sequence number
+(u16), the controller (u8) and its buttons (u16, bit 0 A, then B, X, Y, LB, RB, LT, RT, Back, Start, Up, Down,
+Left, Right). A packet goes out on every change and again every 100 ms while a button is held; the host lets go of
+the buttons of a controller that has been silent for 1.5 s.
+
 ## Tests
 
-`make test` checks the frame assembly, the sound queue and the settings. It needs neither a Pi nor the library.
+`make test` checks the frame assembly, the sound queue, the settings, the controller buttons and where the
+picture goes on an HDMI screen. It needs neither a Pi nor the library.
 
 ## License
 

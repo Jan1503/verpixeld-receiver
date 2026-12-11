@@ -1,35 +1,41 @@
-// verpixeld receiver: shows the RGB frames a verpixeld host sends over the network on a HUB75 wall.
-// It can also play the host's sound and hand it the picture of a USB camera. Everything else happens on the host. GPL-3.0-or-later.
+// verpixeld receiver: shows the RGB frames a verpixeld host sends over the network on a HUB75 wall, on an
+// HDMI screen, or both. It can also play the host's sound, hand it the picture of a USB camera and the buttons
+// of game controllers. Everything else happens on the host. GPL-3.0-or-later.
 
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <poll.h>
+#include <grp.h>
 #include <pwd.h>
 #include <sys/stat.h>
 
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <memory>
 #include <mutex>
 #include <thread>
 
 #include "audio.h"
+#include "bluetooth.h"
 #include "camera.h"
 #include "config.h"
 #include "graphics.h"
+#include "hdmi.h"
 #include "led-matrix.h"
 #include "page.h"
+#include "pads.h"
 #include "stream.h"
 #include "web.h"
 
-#define VERSION "1.1"
+#define VERSION "1.2"
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
 
 constexpr uint16_t StreamPort = 7777, DiscoveryPort = 7778, WebPort = 5000;
-constexpr uint8_t Probe = 0x01, Announce = 0x02, NeedKey = 0x03, Shown = 0x04;
+constexpr uint8_t Probe = 0x01, Announce = 0x02, NeedKey = 0x03, Shown = 0x04, PadButtons = 0x05;
 constexpr uint8_t RgbBits = 24;  // tells the host to send RGB frames instead of panel bit planes
 const char *const DropUser = "daemon";
 
@@ -47,6 +53,46 @@ struct Shared {
     int width = 0, height = 0;
     Audio *audio = nullptr;
     Camera *camera = nullptr;
+    Pads *pads = nullptr;
+    Bluetooth *bluetooth = nullptr;
+    Hdmi *hdmi = nullptr;
+    // Where the frames come from: the controllers' buttons go back there.
+    int streamSocket = -1;
+    sockaddr_in sender{};
+    bool haveSender = false;
+};
+
+// VPXD 0x05, sequence u16, controller u8, buttons u16 (bit 0 = A, see PadButton), big endian.
+void sendPad(Shared &s, int pad, uint16_t buttons) {
+    // Starts somewhere else after every start, so the host does not take the new packets for old ones.
+    static std::atomic<uint16_t> sequence{uint16_t(std::chrono::steady_clock::now().time_since_epoch().count() >> 10)};
+    const uint16_t q = sequence++;
+    const uint8_t p[] = {'V', 'P', 'X', 'D', PadButtons, uint8_t(q >> 8), uint8_t(q), uint8_t(pad), uint8_t(buttons >> 8), uint8_t(buttons)};
+    std::lock_guard<std::mutex> hold(s.lock);
+    if (s.haveSender) sendto(s.streamSocket, p, sizeof p, 0, reinterpret_cast<const sockaddr *>(&s.sender), sizeof s.sender);
+}
+
+// A picture in memory that the drawing functions of the LED library can paint on, for the HDMI screen.
+class PixelCanvas : public rgb_matrix::Canvas {
+public:
+    PixelCanvas(int w, int h) : w_(w), h_(h), rgb(size_t(w) * size_t(h) * 3) {}
+    int width() const override { return w_; }
+    int height() const override { return h_; }
+    void SetPixel(int x, int y, uint8_t r, uint8_t g, uint8_t b) override {
+        if (x < 0 || y < 0 || x >= w_ || y >= h_) return;
+        uint8_t *p = &rgb[(size_t(y) * size_t(w_) + size_t(x)) * 3];
+        p[0] = r, p[1] = g, p[2] = b;
+    }
+    void Clear() override { std::fill(rgb.begin(), rgb.end(), 0); }
+    void Fill(uint8_t r, uint8_t g, uint8_t b) override {
+        for (size_t k = 0; k < rgb.size(); k += 3) rgb[k] = r, rgb[k + 1] = g, rgb[k + 2] = b;
+    }
+
+private:
+    int w_, h_;
+
+public:
+    std::vector<uint8_t> rgb;
 };
 
 struct Identity {
@@ -170,6 +216,8 @@ Response statusJson(Shared &s, Clock::time_point started) {
     std::string cameraName;
     const bool haveCamera = !findCamera(&cameraName).empty();
     const std::string sound = s.audio ? ",\"audio\":" + s.audio->json() : "";
+    const std::string pads = s.pads ? s.pads->names() : "";
+    const std::string hdmi = s.hdmi ? s.hdmi->status() : "off";
     std::lock_guard<std::mutex> hold(s.lock);
     char b[1024];
     std::snprintf(b, sizeof b,
@@ -181,12 +229,16 @@ Response statusJson(Shared &s, Clock::time_point started) {
                   RgbBits, StreamPort, WebPort, (unsigned long long)s.good, (unsigned long long)s.drop, double(s.fps), up, temp,
                   int(s.brightness), s.from.c_str(), s.wrong.c_str(), haveCamera && s.config.camera ? 1 : 0, cameraName.c_str(),
                   s.camera->busy() ? 1 : 0);
-    return {200, "application/json", b + sound + "}"};
+    return {200, "application/json", b + sound + ",\"pads\":\"" + pads + "\",\"hdmi\":\"" + hdmi + "\",\"bluetooth\":" +
+                                         (s.bluetooth ? "1" : "0") + "}"};
 }
 
 Response handle(Shared &s, Clock::time_point started, const Request &q) {
     if (q.path == "/" || q.path == "/index.html") return {200, "text/html; charset=utf-8", PAGE};
     if (q.path == "/status") return statusJson(s, started);
+
+    if (q.path == "/bluetooth" && q.method == "GET")
+        return s.bluetooth ? Response{200, "application/json", s.bluetooth->json()} : fail(404, "no Bluetooth");
 
     if (q.path == "/config" && q.method == "GET") {
         std::lock_guard<std::mutex> hold(s.lock);
@@ -238,6 +290,17 @@ Response handle(Shared &s, Clock::time_point started, const Request &q) {
         return {};
     }
 
+    if (q.path.rfind("/bluetooth/", 0) == 0) {
+        if (!s.bluetooth) return fail(404, "no Bluetooth");
+        const auto mac = form.find("mac");
+        const std::string address = mac == form.end() ? "" : mac->second;
+        const bool started = q.path == "/bluetooth/search" ? s.bluetooth->search()
+                             : q.path == "/bluetooth/pair"  ? s.bluetooth->pair(address)
+                             : q.path == "/bluetooth/forget" ? s.bluetooth->forget(address)
+                                                              : false;
+        return started ? Response{} : fail(409, "busy, or not a Bluetooth address");
+    }
+
     if (q.path != "/brightness" && q.path != "/config") return fail(404, "not found");
     std::lock_guard<std::mutex> hold(s.lock);
     Config next = s.config;
@@ -258,7 +321,7 @@ Response handle(Shared &s, Clock::time_point started, const Request &q) {
     return {};
 }
 
-void drawTest(rgb_matrix::FrameCanvas *c, const std::string &what) {
+void drawTest(rgb_matrix::Canvas *c, const std::string &what) {
     const int w = c->width(), h = c->height();
     if (what == "red") return c->Fill(255, 0, 0);
     if (what == "green") return c->Fill(0, 255, 0);
@@ -278,7 +341,7 @@ void drawTest(rgb_matrix::FrameCanvas *c, const std::string &what) {
 }
 
 // Dim text that moves every ten seconds, so it does not wear the same LEDs. Black after ten minutes.
-void drawIdle(rgb_matrix::FrameCanvas *c, const rgb_matrix::Font *font, const std::string &name, long seconds) {
+void drawIdle(rgb_matrix::Canvas *c, const rgb_matrix::Font *font, const std::string &name, long seconds) {
     c->Clear();
     if (!font || seconds > 600) return;
     const std::string lines[] = {name, identify().ip, "waiting for verpixeld"};
@@ -328,6 +391,8 @@ void streamLoop(Shared &s, const Config &c, int sock, rgb_matrix::RGBMatrix *mat
     FrameAssembler frames(s.width, s.height);
     rgb_matrix::FrameCanvas *back = matrix ? matrix->CreateFrameCanvas() : nullptr;
     std::vector<rgb_matrix::Color> pixels(size_t(s.width) * size_t(s.height));
+    std::vector<uint8_t> received;     // the last picture as RGB, for the HDMI screen
+    PixelCanvas screen(s.width, s.height);  // tests and the idle text for the HDMI screen
 
     sockaddr_in sender{};
     bool haveSender = false, open = false, painted = false;
@@ -340,9 +405,21 @@ void streamLoop(Shared &s, const Config &c, int sock, rgb_matrix::RGBMatrix *mat
 
     const auto swap = [&] { back = matrix->SwapOnVSync(back); };
     const auto present = [&] {
+        if (s.hdmi && !received.empty()) s.hdmi->show(received.data(), brightness);
         if (!matrix) return;
         back->SetPixels(0, 0, s.width, s.height, pixels.data());
         swap();
+    };
+    // A test picture or the idle screen, on both outputs.
+    const auto draw = [&](const std::function<void(rgb_matrix::Canvas *)> &paint) {
+        if (matrix) {
+            paint(back);
+            swap();
+        }
+        if (s.hdmi) {
+            paint(&screen);
+            s.hdmi->show(screen.rgb.data(), brightness);
+        }
     };
 
     while (g_run) {
@@ -353,10 +430,12 @@ void streamLoop(Shared &s, const Config &c, int sock, rgb_matrix::RGBMatrix *mat
         const ssize_t n = poll(&fd, 1, 50) > 0 ? recvfrom(sock, buf, sizeof buf, 0, reinterpret_cast<sockaddr *>(&from), &len) : -1;
         const auto now = Clock::now();
 
-        if (brightness != s.brightness && matrix) {
+        if (brightness != s.brightness) {
             brightness = s.brightness;
-            matrix->SetBrightness(uint8_t(brightness));
-            back->SetBrightness(uint8_t(brightness));
+            if (matrix) {
+                matrix->SetBrightness(uint8_t(brightness));
+                back->SetBrightness(uint8_t(brightness));
+            }
             idleStep = -1;
             if (painted && shownTest.empty()) present();  // pixels keep the brightness they were drawn with
         }
@@ -370,10 +449,8 @@ void streamLoop(Shared &s, const Config &c, int sock, rgb_matrix::RGBMatrix *mat
         if (test != shownTest) {
             shownTest = test;
             idleStep = -1;
-            if (matrix && !test.empty()) {
-                drawTest(back, test);
-                swap();
-            } else if (painted) present();
+            if (!test.empty()) draw([&test](rgb_matrix::Canvas *c) { drawTest(c, test); });
+            else if (painted) present();
         }
 
         if (n > 0) {
@@ -389,6 +466,8 @@ void streamLoop(Shared &s, const Config &c, int sock, rgb_matrix::RGBMatrix *mat
                 std::lock_guard<std::mutex> hold(s.lock);
                 s.from = inet_ntop(AF_INET, &from.sin_addr, text, sizeof text);
                 s.wrong.clear();
+                s.sender = from;
+                s.haveSender = true;
             }
             bool lost = false;
             const auto r = frames.add(buf, size_t(n), &lost);
@@ -406,6 +485,7 @@ void streamLoop(Shared &s, const Config &c, int sock, rgb_matrix::RGBMatrix *mat
                 if (!open) {
                     const auto &px = frames.pixels();
                     for (size_t k = 0; k < pixels.size(); k++) pixels[k] = rgb_matrix::Color(px[k * 3], px[k * 3 + 1], px[k * 3 + 2]);
+                    if (s.hdmi) received.assign(px.begin(), px.begin() + std::min(px.size(), pixels.size() * 3));
                     painted = true;
                     idleStep = -1;
                     if (shownTest.empty()) present();
@@ -433,8 +513,9 @@ void streamLoop(Shared &s, const Config &c, int sock, rgb_matrix::RGBMatrix *mat
             std::lock_guard<std::mutex> hold(s.lock);
             s.from.clear();
             s.wrong.clear();
+            s.haveSender = false;
         }
-        if (haveSender || !matrix || !shownTest.empty() || (c.idle == "hold" && painted)) continue;
+        if (haveSender || (!matrix && !s.hdmi) || !shownTest.empty() || (c.idle == "hold" && painted)) continue;
         if (silent / 10 == idleStep) continue;
         idleStep = silent / 10;
         painted = false;
@@ -443,8 +524,7 @@ void streamLoop(Shared &s, const Config &c, int sock, rgb_matrix::RGBMatrix *mat
             std::lock_guard<std::mutex> hold(s.lock);
             name = s.config.name;
         }
-        drawIdle(back, c.idle == "info" ? font : nullptr, name, silent);
-        swap();
+        draw([&](rgb_matrix::Canvas *canvas) { drawIdle(canvas, c.idle == "info" ? font : nullptr, name, silent); });
     }
 }
 
@@ -476,11 +556,27 @@ int main(int argc, char **argv) {
     rgb_matrix::Font font;
     const bool haveFont = font.LoadFont(fontPath.c_str());
 
-    rgb_matrix::RGBMatrix *matrix = createMatrix(c);
+    // Without HUB75 panels the size comes from the settings: panel size times chain and parallel chains.
+    s.width = c.cols * c.chain;
+    s.height = c.rows * c.parallel;
+    std::unique_ptr<Hdmi> hdmi;
+    if (c.hdmi != "off") hdmi = std::make_unique<Hdmi>(c.hdmi, c.hdmi_mode, s.width, s.height);  // still root here
+
+    rgb_matrix::RGBMatrix *matrix = c.hub75 ? createMatrix(c) : nullptr;  // drops to the user "daemon"
     // Wrong settings must not lock the user out of the page that corrects them.
-    if (!matrix) std::fprintf(stderr, "the matrix did not start with these settings; only the web page is available\n");
-    s.width = matrix ? matrix->width() : c.cols * c.chain;
-    s.height = matrix ? matrix->height() : c.rows * c.parallel;
+    if (c.hub75 && !matrix) std::fprintf(stderr, "the matrix did not start with these settings; only the web page is available\n");
+    if (matrix) {
+        s.width = matrix->width();
+        s.height = matrix->height();
+        if (hdmi && (s.width != c.cols * c.chain || s.height != c.rows * c.parallel))
+            hdmi = std::make_unique<Hdmi>(c.hdmi, c.hdmi_mode, s.width, s.height);  // a pixel mapper changed the size
+    }
+    if (!matrix && getuid() == 0) {
+        // The LED library drops the rights itself; without it we do. The groups from systemd stay.
+        const passwd *user = getpwnam(DropUser);
+        if (!user || setresgid(user->pw_gid, user->pw_gid, user->pw_gid) != 0 || setresuid(user->pw_uid, user->pw_uid, user->pw_uid) != 0)
+            std::perror("dropping root");
+    }
 
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
@@ -494,6 +590,19 @@ int main(int argc, char **argv) {
     Audio audio(card, g_run);
     Camera camera(g_run);
     s.camera = &camera;
+    s.streamSocket = stream;
+    Bluetooth bluetooth(g_run);
+    if (bluetooth.available()) s.bluetooth = &bluetooth;
+    Pads pads(g_run, [&s](int pad, uint16_t buttons) { sendPad(s, pad, buttons); });
+    std::thread controllers;
+    if (c.pads) {
+        s.pads = &pads;
+        controllers = std::thread([&] { pads.loop(); });
+    }
+    if (hdmi) {
+        s.hdmi = hdmi.get();
+        hdmi->start(g_run);
+    }
     std::thread hear, play;
     if (!card.empty()) {
         s.audio = &audio;
@@ -504,8 +613,8 @@ int main(int argc, char **argv) {
     std::thread pages([&] {
         while (g_run) serveOne(web, [&](const Request &q) { return handle(s, started, q); });
     });
-    std::printf("verpixeld receiver " VERSION ", %dx%d, page on port %d, sound %s\n", s.width, s.height, WebPort,
-                card.empty() ? "off" : card.c_str());
+    std::printf("verpixeld receiver " VERSION ", %dx%d, page on port %d, sound %s, HUB75 %s, HDMI %s\n", s.width, s.height,
+                WebPort, card.empty() ? "off" : card.c_str(), matrix ? "on" : "off", c.hdmi.c_str());
     std::fflush(stdout);
 
     streamLoop(s, c, stream, matrix, haveFont ? &font : nullptr);
@@ -514,6 +623,8 @@ int main(int argc, char **argv) {
     if (hear.joinable()) hear.join();
     if (play.joinable()) play.join();
     discover.join();
+    if (controllers.joinable()) controllers.join();
+    if (hdmi) hdmi->stop();
     if (matrix) {
         matrix->Clear();
         delete matrix;

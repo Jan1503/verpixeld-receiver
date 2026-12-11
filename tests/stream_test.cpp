@@ -3,7 +3,10 @@
 #include <cstdio>
 #include <string>
 
+#include "../src/bluetooth.h"
 #include "../src/config.h"
+#include "../src/hdmi.h"
+#include "../src/pads.h"
 #include "../src/pcm.h"
 #include "../src/stream.h"
 
@@ -105,5 +108,56 @@ int main() {
     assert(!c.set("name", "a\"b") && !c.set("name", "<b>") && !c.set("name", "a\nb") && c.set("name", "Hallway"));
     assert(c.set("sound", "plughw:CARD=Go,DEV=0") && c.set("sound", "off"));
     assert(!c.set("sound", "file:x,raw") && !c.set("sound", "plughw:0|id") && !c.set("sound", ""));
+    assert(c.set("hdmi", "fit") && c.set("hdmi", "pixel") && !c.set("hdmi", "on"));
+    assert(c.set("hdmi_mode", "1920x1080") && c.set("hdmi_mode", "auto") && !c.set("hdmi_mode", "1920x") && !c.set("hdmi_mode", "x1") &&
+           !c.set("hdmi_mode", "1x2x3") && !c.set("hdmi_mode", "big"));
+    assert(c.set("hub75", "0") && !c.set("pads", "2"));
+
+    // the picture on the screen: whole multiples, centred; shrunk when too big; 1:1 for sending cards
+    const HdmiPlace fit = hdmiPlace("fit", 384, 192, 1920, 1080);
+    assert(fit.w == 1920 && fit.h == 960 && fit.x == 0 && fit.y == 60);
+    const HdmiPlace tall = hdmiPlace("fit", 64, 128, 1280, 720);
+    assert(tall.w == 320 && tall.h == 640 && tall.x == 480 && tall.y == 40);
+    const HdmiPlace big = hdmiPlace("fit", 4000, 1000, 1920, 1080);
+    assert(big.w == 1920 && big.h == 480 && big.y == 300);
+    const HdmiPlace one = hdmiPlace("pixel", 384, 192, 1920, 1080);
+    assert(one.x == 0 && one.y == 0 && one.w == 384 && one.h == 192);
+
+    // controllers: buttons, d-pad hat, stick with hysteresis, analogue triggers
+    PadState pad;
+    pad.axes[ABS_X] = {0, 255};
+    pad.axes[ABS_Y] = {0, 255};
+    pad.axes[ABS_GAS] = {0, 1023};
+    const auto ev = [&pad](int type, int code, int value) {
+        input_event e{};
+        e.type = uint16_t(type), e.code = uint16_t(code), e.value = value;
+        pad.apply(e);
+    };
+    ev(EV_ABS, ABS_X, 128), ev(EV_ABS, ABS_Y, 128);
+    assert(pad.mask() == 0);
+    ev(EV_KEY, BTN_SOUTH, 1), ev(EV_KEY, BTN_START, 1);
+    assert(pad.mask() == (1 << PadA | 1 << PadStart));
+    ev(EV_KEY, BTN_SOUTH, 0), ev(EV_KEY, BTN_START, 0);
+    ev(EV_ABS, ABS_HAT0X, -1);
+    assert(pad.mask() == 1 << PadLeft);
+    ev(EV_ABS, ABS_HAT0X, 0);
+    ev(EV_ABS, ABS_X, 250);                 // far right
+    assert(pad.mask() == 1 << PadRight);
+    ev(EV_ABS, ABS_X, 185);                 // 450: still held, under the 500 to press
+    assert(pad.mask() == 1 << PadRight);
+    ev(EV_ABS, ABS_X, 160);                 // 254: let go
+    assert(pad.mask() == 0);
+    ev(EV_ABS, ABS_X, 185);                 // 450 is not enough to press
+    assert(pad.mask() == 0);
+    ev(EV_ABS, ABS_Y, 200);                 // 568: down needs 750
+    assert(pad.mask() == 0);
+    ev(EV_ABS, ABS_GAS, 900);
+    assert(pad.mask() == 1 << PadRT);
+    ev(EV_ABS, ABS_GAS, 0);
+    ev(EV_KEY, BTN_JOYSTICK + 1, 1);        // a simple HID pad
+    assert(pad.mask() == 1 << PadB);
+
+    assert(isBluetoothAddress("AA:bb:01:23:45:67") && !isBluetoothAddress("AA:BB:01:23:45:6") && !isBluetoothAddress("AA:BB:01:23:45;67") &&
+           !isBluetoothAddress("AA:BB:01:23:45:6G") && !isBluetoothAddress("--help           "));
     std::puts("ok");
 }

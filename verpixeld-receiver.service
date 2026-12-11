@@ -8,8 +8,8 @@ Conflicts=rgbdisplay.service rgb-display.service
 [Service]
 # Starts as root for the GPIO, then drops to the user "daemon".
 ExecStart=/usr/local/bin/verpixeld-receiver /var/lib/verpixeld-receiver/config
-# still needed after that: the sound card and the camera
-SupplementaryGroups=audio video
+# still needed after that: the sound card, the camera and HDMI, the game controllers
+SupplementaryGroups=audio video render input
 StateDirectory=verpixeld-receiver
 Restart=always
 RestartSec=1
