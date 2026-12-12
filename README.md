@@ -80,7 +80,7 @@ also be `black` or `hold` (the last picture stays).
 ## Sound and camera
 
 **Sound** goes to the first sound card that is not an HDMI socket. Another one can be set as an ALSA device
-(`plughw:CARD=Go,DEV=0`), `off` switches it off. A wall added in verpixeld under Settings → Walls uses it right away;
+(`plughw:CARD=Go,DEV=0`), `off` switches it off. A wall added on verpixeld's overview (`/walls`) uses it right away;
 otherwise choose the receiver as audio output there. The Pi's own headphone socket does not work, because the LED
 library needs its hardware.
 
